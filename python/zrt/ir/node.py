@@ -119,6 +119,29 @@ class OpNode:
     # ── convenience ──────────────────────────────────────────────────────────
 
     @property
+    def kind(self) -> str:
+        """Legacy Op compatibility: analytical/spec operator kind."""
+        return self.attrs.get("spec_kind", self.op_type)
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        """Legacy Op compatibility: operator metadata dictionary."""
+        return self.attrs
+
+    @property
+    def layer_id(self) -> int:
+        """Legacy Op compatibility: integer logical layer id."""
+        try:
+            return int(self.layer)
+        except (TypeError, ValueError):
+            return -1
+
+    @property
+    def layer_kind(self):
+        """Legacy Op compatibility: layer kind marker."""
+        return self.attrs.get("layer_kind", "dense")
+
+    @property
     def is_fused(self) -> bool:
         return bool(self.fused_from) or self.num_sub_ops > 1
 

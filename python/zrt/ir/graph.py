@@ -280,6 +280,79 @@ class OpGraph:
 
     # ── hierarchy view ────────────────────────────────────────────────────────
 
+
+    # ── legacy training-IR compatibility ─────────────────────────────────────
+
+    @property
+    def ops(self) -> list[OpNode]:
+        """Legacy view of non-communication operation nodes.
+
+        Several training formula-model helpers still iterate ``graph.ops``.
+        OpGraph stores all nodes in ``nodes`` and represents communication as
+        ``comm.*`` nodes, so this returns only compute/memory nodes.
+        """
+        return [node for node in self.nodes.values() if not node.is_comm]
+
+    def ops_for_layer(self, layer_id: int) -> list[OpNode]:
+        """Return non-communication nodes belonging to one logical layer.
+
+        This mirrors ``zrt.training.ir.training_graph.Graph.ops_for_layer`` so
+        legacy training composers can consume the OpGraph-native builder during
+        the migration period. Embedding/final/lm-head nodes use layer ``-1``
+        and are intentionally excluded from layer stages, matching the old
+        layer-index behavior.
+        """
+        lid = str(layer_id)
+        return [
+            node for node in self.nodes.values()
+            if not node.is_comm and getattr(node, "layer", "") == lid
+        ]
+
+    def ops_for_stage(self, stage_layer_ids: list[int]) -> list[OpNode]:
+        """Return non-communication nodes for a PP stage.
+
+        Legacy schedule code still calls ``graph.ops_for_stage(...)``. The
+        OpGraph builder is now the default in several tests, so keeping this
+        adapter on OpGraph avoids forcing callers to know which IR they got.
+        """
+        selected = {str(lid) for lid in stage_layer_ids}
+        return [
+            node for node in self.nodes.values()
+            if not node.is_comm and getattr(node, "layer", "") in selected
+        ]
+
+    @property
+    def collectives(self):
+        """Return comm OpNodes as legacy ``Collective`` objects.
+
+        ``pipeline_step_time`` and ``total_comm_time`` historically consumed
+        ``Graph.collectives``. OpGraph represents communication as ``comm.*``
+        nodes instead, so this property reconstructs the small legacy view
+        needed by the formula-based composer.
+        """
+        try:
+            from zrt.training.ir.training_graph import Collective
+        except Exception:  # pragma: no cover - defensive import guard
+            return []
+
+        result = []
+        for node in self.nodes.values():
+            if not node.is_comm:
+                continue
+            attrs = node.attrs or {}
+            result.append(Collective(
+                name=node.name or node.id,
+                kind=attrs.get("comm_kind", "AG"),
+                group=attrs.get("comm_group", "TP"),
+                bytes_=int(attrs.get("comm_bytes", 0)),
+                inserted_after=attrs.get("inserted_after"),
+                inserted_before=attrs.get("inserted_before"),
+                rounds=int(attrs.get("comm_rounds", 1)),
+                overlap=bool(attrs.get("comm_overlap", False)),
+                phase=attrs.get("comm_phase", "fwd"),
+            ))
+        return result
+
     @property
     def hierarchy(self) -> "GraphHierarchy":  # noqa: F821
         """Lazily-built scope tree.  Invalidated by structural mutations."""

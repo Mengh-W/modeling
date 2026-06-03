@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from zrt.hardware.spec import LinkSpec
-from zrt.training.models.comm import CommSpec
+from zrt.training.ir.training_graph import Collective
 from zrt.training.spec.strategy import Strategy
 from zrt.training.spec.system import SystemSpec
 
@@ -109,7 +109,9 @@ class CommDomain:
 
         ``EXPERT_DP`` uses Megatron-Core's distributed-optimizer convention
         for routed-expert AG/RS: ``dp`` when EP is disabled, otherwise
-        ``dp // ep`` after requiring a regular expert-DP layout.
+        the remaining DP replica count after EP placement.  In configs
+        where EP >= DP, each routed expert shard has no extra DP replica,
+        so the group size is 1 and routed AG/RS is free.
         """
         kind = kind.upper()
         if kind in ("EXPERT_DP", "EDP"):
@@ -127,16 +129,14 @@ class CommDomain:
         dp = max(self.strategy.dp, 1)
         if ep <= 1:
             return dp
-        if dp < ep:
-            raise ValueError(
-                f"dp must be >= ep for expert-DP sharding (dp={dp}, ep={ep})"
-            )
-        if dp % ep != 0:
-            raise ValueError(
-                f"dp must be divisible by ep for expert-DP sharding "
-                f"(dp={dp}, ep={ep})"
-            )
-        return dp // ep
+        if ep >= dp:
+            return 1
+        # When DP is larger than EP, use the regular orthogonal expert-DP
+        # replica factor.  Non-divisible exploratory configs are rounded down
+        # to at least one group member instead of crashing the estimator;
+        # Strategy.validate still enforces the architectural divisibility
+        # that matters (num_experts % ep == 0).
+        return max(1, dp // ep)
 
     def group_instances(self, kind: str) -> list[list[int]]:
         """All non-degenerate rank instances for ``kind``.
@@ -220,7 +220,7 @@ class CommDomain:
 
     # ─ Pricing ──────────────────────────────────────────────────────
 
-    def time(self, c: CommSpec) -> float:
+    def time(self, c: Collective) -> float:
         """Cost ``c`` using the appropriate tier-aware path.
 
         Dispatch:
@@ -280,14 +280,14 @@ class CommDomain:
             return collective_time_hierarchical(c, size, self.system)
         return collective_time(c, size, self.link(c.group))
 
-    def time_ar(self, c: CommSpec) -> float:
+    def time_ar(self, c: Collective) -> float:
         """Convenience: AR cost regardless of ``c.kind`` (treat as AR).
 
         Some call sites pass an AR-volumed collective tagged as RS to
         signal ZeRO≥1. This explicit helper avoids hijacking the kind
         field for that purpose.
         """
-        ar_c = CommSpec(kind="AR", group=c.group, bytes_=c.bytes_, name=c.name)
+        ar_c = Collective(name=c.name, kind="AR", group=c.group, bytes_=c.bytes_)
         return self.time(ar_c)
 
     # ─ Debug ────────────────────────────────────────────────────────

@@ -35,7 +35,10 @@ def _node_label(node: "OpNode") -> str:
     inp = node.input_shapes()
     out = node.output_shapes()
     if inp and out:
-        parts.append(f"{_shape_str(inp[0])} → {_shape_str(out[0])}")
+        # Keep DOT files ASCII-safe so tests and downstream tools that read
+        # them with the platform default encoding (for example Windows GBK)
+        # do not fail on UTF-8-only glyphs.
+        parts.append(f"{_shape_str(inp[0])} -> {_shape_str(out[0])}")
     # \\n in Python source → literal \n in file → newline in DOT renderer
     return "\\n".join(parts)
 

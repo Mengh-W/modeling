@@ -98,7 +98,8 @@ class ZeroFSDPPass(GraphPass):
                     mem_bytes=weight_bytes,
                 )
                 
-                ag_fwd_id = f"comm_fsdp_ag_{first_fwd.id}"
+                layer_id = self._logical_layer_id(layer)
+                ag_fwd_id = f"comm_fsdp_ag_{layer_id}_{first_fwd.id}"
                 ag_fwd = OpNode(
                     id=ag_fwd_id,
                     op_type="comm.all_gather",
@@ -137,7 +138,8 @@ class ZeroFSDPPass(GraphPass):
                     mem_bytes=weight_bytes,
                 )
                 
-                ag_bwd_id = f"comm_fsdp_ag_bwd_{first_bwd.id}"
+                layer_id = self._logical_layer_id(layer)
+                ag_bwd_id = f"comm_fsdp_ag_bwd_{layer_id}_{first_bwd.id}"
                 ag_bwd = OpNode(
                     id=ag_bwd_id,
                     op_type="comm.all_gather",
@@ -167,7 +169,8 @@ class ZeroFSDPPass(GraphPass):
                     mem_bytes=grad_bytes,
                 )
                 
-                rs_id = f"comm_fsdp_rs_{last_bwd.id}"
+                layer_id = self._logical_layer_id(layer)
+                rs_id = f"comm_fsdp_rs_{layer_id}_{last_bwd.id}"
                 rs = OpNode(
                     id=rs_id,
                     op_type="comm.reduce_scatter",
@@ -186,37 +189,67 @@ class ZeroFSDPPass(GraphPass):
                 self._rewire(graph, last_bwd.id, rs)
 
     def _get_layers(self, graph: OpGraph) -> list[str]:
-        """Get layer scopes from the graph.
-        
-        Args:
-            graph: OpGraph to analyze
-            
-        Returns:
-            List of layer scopes
+        """Get logical transformer-layer identifiers from the graph.
+
+        Prefer the normalized ``OpNode.layer`` field when it is available.
+        Training CLI runs may use LayerProfile/typical-layer capture: for
+        example ``--layers 4`` on DeepSeek-V3 captures two representative
+        physical layers (dense + MoE) but the user-visible trace still models
+        four traced layers.  ZeRO-3 FSDP communication is a per-logical-layer
+        effect, so synthesize logical layer entries and map them onto captured
+        representative layers when needed.
         """
+        layer_ids = {
+            str(node.layer)
+            for node in graph.nodes.values()
+            if node.layer not in (None, "") and not node.op_type.startswith("comm.")
+        }
+        if layer_ids:
+            ordered = sorted(layer_ids, key=lambda x: (not x.isdigit(), x))
+            expected = int(graph.metadata.get("num_layers_traced") or 0)
+            if expected > len(ordered):
+                # Round-robin logical traced layers over captured representatives.
+                # The logical prefix keeps comm node ids unique; the representative
+                # suffix tells _node_in_layer which real nodes to attach to.
+                return [
+                    f"layer:{i}@rep:{ordered[i % len(ordered)]}"
+                    for i in range(expected)
+                ]
+            return [f"layer:{lid}@rep:{lid}" for lid in ordered]
+
         layers = set()
         for node in graph.nodes.values():
-            scope = node.scope
-            # Extract layer scope (assuming format like "model.layers.0.self_attn")
+            scope = node.scope or ""
             parts = scope.split(".")
             for i, part in enumerate(parts):
                 if part == "layers" and i + 1 < len(parts):
-                    layer_scope = ".".join(parts[:i+2])
-                    layers.add(layer_scope)
+                    layers.add(".".join(parts[:i + 2]))
                     break
-        return list(layers)
+        ordered_scopes = sorted(layers)
+        expected = int(graph.metadata.get("num_layers_traced") or 0)
+        if ordered_scopes and expected > len(ordered_scopes):
+            return [
+                f"logical_scope:{i}@rep:{ordered_scopes[i % len(ordered_scopes)]}"
+                for i in range(expected)
+            ]
+        return ordered_scopes
+
+    def _logical_layer_id(self, layer_scope: str) -> str:
+        """Return a filesystem/id-safe logical layer id for inserted comm nodes."""
+        logical = layer_scope.split("@rep:", 1)[0]
+        return (logical.replace(":", "_")
+                       .replace(".", "_")
+                       .replace("/", "_"))
 
     def _node_in_layer(self, node: OpNode, layer_scope: str) -> bool:
-        """Check if a node is in a layer.
-        
-        Args:
-            node: OpNode to check
-            layer_scope: Layer scope to check against
-            
-        Returns:
-            True if node is in the layer, False otherwise
-        """
-        return node.scope.startswith(layer_scope)
+        """Check if a node belongs to the captured representative layer."""
+        if layer_scope.startswith("layer:"):
+            rep = layer_scope.split("@rep:", 1)[1] if "@rep:" in layer_scope else layer_scope.split(":", 1)[1]
+            return str(node.layer) == rep
+        if layer_scope.startswith("logical_scope:") and "@rep:" in layer_scope:
+            rep_scope = layer_scope.split("@rep:", 1)[1]
+            return (node.scope or "").startswith(rep_scope)
+        return (node.scope or "").startswith(layer_scope)
 
     def _prepend_comm(self, g: OpGraph, dst_id: str, comm_node: OpNode):
         """Insert comm_node between all predecessors of dst_id and dst_id itself.

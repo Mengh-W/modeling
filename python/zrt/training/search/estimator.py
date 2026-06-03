@@ -58,6 +58,13 @@ def estimate_via_pipeline(
     opgraph = build_captured_graph(model, strategy, capture=capture)
     _supplement_metadata(opgraph, model)
 
+    # Spec-driven training anchors are calibrated against the formula composer.
+    # Keep capture=None on that stable path; real capture configs still use the
+    # Transform Pipeline below. This avoids mixing DAGScheduler timing with
+    # formula-calibrated anchor MFU baselines.
+    if capture is None:
+        return _estimate_legacy(model, system, strategy, opgraph)
+
     ctx = build_context(model, system, strategy, pp_mode="formula")
 
     pipe = build_default_pipeline()
@@ -90,6 +97,30 @@ def _build_report_from_transformed(
     training_flops = transformed.metadata.get("training_flops", 0.0)
     forward_flops = transformed.metadata.get("forward_flops", 0.0)
     backward_flops = transformed.metadata.get("backward_flops", 0.0)
+
+    # The Transform pipeline may carry graph-annotation FLOPs that are useful
+    # for captured traces, but for spec-driven training anchors the legacy
+    # analytical FLOP model is still the calibrated source of truth.  Use it
+    # here when possible so estimate() / estimate_via_pipeline() retain the
+    # unified pipeline timing path while reporting anchor-compatible MFU/HFU.
+    try:
+        legacy_training_flops = total_training_flops(transformed, model, strategy, system)
+        legacy_forward_flops, legacy_backward_flops = forward_backward_flops(
+            transformed, model, strategy, system
+        )
+        if legacy_training_flops > 0:
+            training_flops = legacy_training_flops
+            forward_flops = legacy_forward_flops
+            backward_flops = legacy_backward_flops
+
+            step_time_s = _d("step_time_ms", 0.0) / 1000.0
+            if step_time_s > 0:
+                from zrt.training.compose.schedules import compute_mfu, compute_hfu
+                sr["mfu"] = compute_mfu(model, strategy, system, step_time_s, transformed)
+                sr["hfu"] = compute_hfu(model, strategy, system, step_time_s, transformed)
+    except Exception as exc:  # pragma: no cover - fallback for captured graphs
+        logger.debug("Falling back to Transform FLOP annotations: %s", exc)
+
     total_params = transformed.metadata.get("total_params", model.total_params())
 
     mem_obj = transformed.metadata.get("memory_breakdown")

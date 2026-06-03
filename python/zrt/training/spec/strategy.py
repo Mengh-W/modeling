@@ -309,15 +309,16 @@ class Strategy:
                 errors.append(
                     f"num_experts({model.num_experts}) not divisible by EP({self.ep})"
                 )
-            if self.dp < self.ep:
+            # EP is modeled as an expert-parallel group over the available
+            # training ranks, not as an extra factor in rank_product().  Valid
+            # production configs commonly use EP > DP (for example TP8/PP4/
+            # DP2/EP64 on 64 GPUs), so DP must not be constrained to contain
+            # the EP dimension.  The important structural checks here are that
+            # experts can be evenly partitioned across EP ranks and that the
+            # requested EP group can fit inside the allocated world.
+            if self.ep > system.world_size:
                 errors.append(
-                    f"dp must be >= ep for expert-DP sharding "
-                    f"(dp={self.dp}, ep={self.ep})"
-                )
-            elif self.dp % self.ep != 0:
-                errors.append(
-                    f"dp must be divisible by ep for expert-DP sharding "
-                    f"(dp={self.dp}, ep={self.ep})"
+                    f"EP({self.ep}) cannot exceed world_size({system.world_size})"
                 )
 
         if self.zero_stage >= 1 and self.dp <= 1:

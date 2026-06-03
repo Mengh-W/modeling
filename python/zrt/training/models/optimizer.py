@@ -198,9 +198,9 @@ def muon_flops_from_geometry(
     a constant across the entire search grid.
 
     Sharding model (matches the rest of the simulator):
-      * Routed experts are placed across the EP dimension; the remaining
-        DP/EP replica factor (``dp // ep``) further splits per-expert NS
-        work after requiring a regular expert-DP layout.
+      * Routed experts are placed across the EP dimension; any remaining
+        expert-DP replica factor further splits per-expert NS work.  When
+        EP >= DP the replica factor is one.
       * Attention + shared experts + dense FFN replicate across EP and are
         ZeRO-sharded across the **full** DP group.
       * All weight matrices are TP-column-sharded (NS still operates on the
@@ -208,16 +208,6 @@ def muon_flops_from_geometry(
       * PP shards layers across the ``pp`` stages.
     """
     tp = max(1, tp); ep = max(1, ep); pp = max(1, pp); dp = max(1, dp)
-    if ep > 1:
-        if dp < ep:
-            raise ValueError(
-                f"dp must be >= ep for expert-DP sharding (dp={dp}, ep={ep})"
-            )
-        if dp % ep != 0:
-            raise ValueError(
-                f"dp must be divisible by ep for expert-DP sharding "
-                f"(dp={dp}, ep={ep})"
-            )
 
 
     moe_ffn_col = max(1, moe_ffn // tp) if moe_ffn else 0
@@ -237,8 +227,9 @@ def muon_flops_from_geometry(
 
     # ── Per-rank split ────────────────────────────────────────────────
     # Routed expert work lands on ``ep`` distinct ranks; within an EP rank,
-    # remaining DP replicas (``dp // ep``) further parallelize NS.
-    ep_dp_replica = dp // ep if ep > 1 else dp
+    # remaining DP replicas further parallelize NS.  When EP >= DP there is
+    # no extra expert-DP replica, so clamp the replica factor to one.
+    ep_dp_replica = max(1, dp // ep) if ep > 1 else dp
     routed_per_rank_per_layer = routed_layer_full // (ep * ep_dp_replica)
 
     non_routed_dp_div = dp if zero_stage >= 1 and dp > 1 else 1
@@ -297,9 +288,9 @@ def muon_step_flops_from_arch(
     the same function without constructing domain objects.
 
     Sharding model (matches the rest of the simulator):
-      * Routed experts are placed across the EP dimension; the remaining
-        DP/EP replica factor (``dp // ep``) further splits per-expert NS
-        work after requiring a regular expert-DP layout.
+      * Routed experts are placed across the EP dimension; any remaining
+        expert-DP replica factor further splits per-expert NS work.  When
+        EP >= DP the replica factor is one.
       * Attention + shared experts + dense FFN replicate across EP and are
         ZeRO-sharded across the **full** DP group.
       * All weight matrices are TP-column-sharded (NS still operates on the

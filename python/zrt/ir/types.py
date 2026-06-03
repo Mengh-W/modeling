@@ -126,6 +126,11 @@ class TensorMeta:
     shape_local: tuple[int, ...] | None = None
 
     @property
+    def shape_logical(self) -> tuple[int, ...]:
+        """Legacy Tensor compatibility: logical/pre-sharded shape."""
+        return self.shape
+
+    @property
     def effective_shape(self) -> tuple[int, ...]:
         return self.shape_local if self.shape_local is not None else self.shape
 
@@ -148,7 +153,9 @@ class TensorMeta:
             shape=shape,
             dtype=dtype,
             mem_bytes=memory_bytes(local, dtype),
-            shape_local=shape_local,
+            # Legacy training cost code assumes shape_local is always set.
+            # Keep the explicit local shape even when no sharding was applied.
+            shape_local=local,
         )
 
     @classmethod
